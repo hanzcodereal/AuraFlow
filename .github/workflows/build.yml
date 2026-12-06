@@ -1,0 +1,88 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    permissions:
+      contents: write
+    container: debian:trixie
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      ANDROID_HOME: /opt/android-sdk
+      ANDROID_NDK: /opt/android-sdk/ndk/30.0.16248370
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+    steps:
+      - name: Install packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl unzip xz-utils bzip2 tar zstd python3 build-essential clang lld ninja-build openjdk-21-jdk-headless
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install the Android SDK
+        run: |
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+          echo '2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258  /tmp/cmdline-tools.zip' | sha256sum -c -
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/cmdline-tools
+          mv /tmp/cmdline-tools/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" "cmake;3.31.6" "ndk;30.0.16248370"
+      - name: Fetch whisper.cpp and ncnn
+        run: |
+          rm -rf third_party/whisper.cpp third_party/ncnn third_party/FFamp
+          git clone --depth 1 --branch v1.9.5 https://github.com/ggml-org/whisper.cpp.git third_party/whisper.cpp || git clone --depth 1 --branch 1.9.5 https://github.com/ggml-org/whisper.cpp.git third_party/whisper.cpp
+          git clone --depth 1 --branch 20261020 --recurse-submodules --shallow-submodules https://github.com/Tencent/ncnn.git third_party/ncnn
+          rm -rf third_party/whisper.cpp/.git third_party/ncnn/.git
+          rm -rf third_party/whisper.cpp/models third_party/whisper.cpp/examples third_party/whisper.cpp/bindings third_party/ncnn/examples third_party/ncnn/benchmark third_party/ncnn/python third_party/ncnn/images
+          echo 'org.gradle.java.home=/usr/lib/jvm/java-21-openjdk-amd64' >> gradle.properties
+      - name: Restore the Skia build
+        id: skia-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/skia
+          key: skia-${{ hashFiles('tools/build_skia.sh', 'tools/skia-args.gn', 'tools/skia_sync.py', 'tools/build_gn.sh', 'tools/skia-patches/**') }}
+      - name: Build Skia
+        if: steps.skia-cache.outputs.cache-hit != 'true'
+        run: tools/build_skia.sh
+      - name: Prepare the signing key
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > aura-flow.jks
+            STORE_PASS="$KEYSTORE_PASSWORD"
+            ALIAS="$KEY_ALIAS"
+          else
+            STORE_PASS="auraflow-$(date +%s)"
+            ALIAS=auraflow
+            keytool -genkeypair -keystore aura-flow.jks -storetype PKCS12 -alias "$ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$STORE_PASS" -keypass "$STORE_PASS" -dname "CN=Hanz Dev Official"
+          fi
+          {
+            echo "storeFile=aura-flow.jks"
+            echo "storePassword=$STORE_PASS"
+            echo "keyAlias=$ALIAS"
+            echo "keyPassword=$STORE_PASS"
+          } > signing.properties
+      - name: Build the release APK
+        run: ./gradlew :app:assembleFossRelease -PupdateRepo=${{ github.repository }} --no-daemon
+      - name: Name the APK
+        id: apk
+        run: |
+          VERSION=$(grep '^versionName=' version.properties | cut -d= -f2)
+          mkdir -p dist
+          cp android/build/outputs/apk/foss/release/*.apk "dist/AuraFlow-$VERSION-foss.apk"
+          (cd dist && sha256sum "AuraFlow-$VERSION-foss.apk" > SHA256SUMS.txt)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: AuraFlow-apk
+          path: dist/*
+      - name: Publish the GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.apk.outputs.version }}
+          name: Aura Flow ${{ steps.apk.outputs.version }}
+          files: dist/*
